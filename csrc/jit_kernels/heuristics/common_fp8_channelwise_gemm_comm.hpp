@@ -710,6 +710,17 @@ inline Fp8GemmRSConfig get_channelwise_gemm_rs_config(int m, int n, int k, int w
         if (std::get<0>(bytes) <= capacity &&
                 deep_gemm_adaptive::tile_spill_ok(2 * wm, wn / 2, output_warps))
             config = {sm_budget, m, bn, 2 * bk, 2 * wm, wn / 2, depth, bytes};
+    // Keep a nearly full two-tile ragged M extent in one tile so each
+    // column can publish and reduce without waiting for a second producer.
+    } else if (world >= 8 && partial_r16_owner && m > bm && m <= 2 * bm &&
+            2 * bm - m <= 2 * packet_rows && local_m < wm && wm - local_m <= packet_rows / 2 &&
+            bk == 128 && stages == 3 && ceil_div(k, bk) <= 4 * stages &&
+            n % (2 * bn) == 0 && ceil_div(n, 2 * bn) <= sm_budget) {
+        const int wide_tiles = n / (2 * bn);
+        const bool use_wide = 2 * wide_tiles >= sm_budget;
+        // Keep the original column grid for short K when widening would leave most CUs idle.
+        if (use_wide || (ceil_div(k, bk) <= 2 * stages && 8 * wide_tiles >= 3 * sm_budget))
+            use_resident_tile(estimate({2 * bm, use_wide ? 2 * bn : bn, bk, 2 * wm, wn, stages}), 1);
     // Short compact packets can shrink K to keep a third column tile resident.
     } else if (world >= 8 && m == bm && bm == wm && local_m <= 2 &&
             is_single_owner_packet(world, local_m, bn) && bk == 128 && stages == 3 && k % 64 == 0) {
@@ -747,6 +758,16 @@ inline Fp8GemmRSConfig get_channelwise_gemm_rs_config(int m, int n, int k, int w
         const auto owner = estimate({local_m, bn, bk, 32, warp_n, stages - 1});
         if (bn % warp_n == 0 && world * columns_before_widening <= owner.resident_blocks() * sm_budget)
             use_tile(owner);
+    }
+    // Trade half of a long whole-M tile for wider columns when the native
+    // grid already spans two waves. This also shortens the row accumulator.
+    if (world > 2 && owner_tail && local_m % wm != 0 && local_m < 2 * wm &&
+            (world >= 8 || local_m >= wm) && m <= bm && m > bm / 2 &&
+            wm % 32 == 0 && wn <= 32 && ceil_div(k, bk) >= 4 * stages &&
+            column_rounds(bn, current().resident_blocks(), sms) == 2) {
+        const int columns = ceil_div(n, 32 * sm_budget) * 32;
+        if (columns > bn && columns < 2 * bn)
+            use_resident_tile(estimate({bm / 2, columns, bk, wm / 2, columns / 2, stages}), 1);
     }
     // Keep a balanced M/N warp grid for short partial owner shards when
     // the smaller fragments fit in the same resident producer rounds.

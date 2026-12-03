@@ -233,6 +233,20 @@ inline Bf16GemmRSConfig get_bf16_gemm_rs_config(int m, int n, int k, int world, 
         }
     }
     if (owner_tail && m >= wm) {
+        // Split a whole-M tile when its narrow column grid already needs a
+        // second wave. Fill both waves with fewer padded output elements per CU.
+        if (world == 2 && warp_k == bk && bm % (2 * wm) == 0 && m <= bm && m > bm / 2 &&
+                stages >= 3 && ceil_div(k, bk) >= 2 * stages) {
+            const int waves = gemm_rs_column_rounds(n, bn, sms);
+            const int rows = bm / 2;
+            const int columns = ceil_div(n, budget * wn) * wn;
+            const int warps = (rows / wm) * (columns / wn);
+            const auto bytes = shared_size(stages + 1, rows, columns, bk);
+            if (waves == 2 && columns > bn && columns < waves * bn &&
+                    warps <= (bm / wm) * (bn / wn) &&
+                    memory.fits_warps(bytes, 1, wm, wn, warps))
+                config = {budget, rows, columns, bk, wm, wn, stages + 1, bytes};
+        }
         int native_warps_n = bn / wn;
         if (m <= bm) {
             // Keep a whole-M tile in one wave with aligned transfer columns.
@@ -445,6 +459,21 @@ inline Bf16GemmRSConfig get_bf16_gemm_rs_config(int m, int n, int k, int world, 
     // A full column wave with wide N tiles benefits from shorter K slices
     // even when it does not need a second resident producer.
     const int input_tiles = ceil_div(k, bk);
+    // Use a second producer wave for smaller accumulators and a deeper
+    // K pipeline when two row tiles cover the short owners.
+    if (world > 2 && owner_tail && local_m < wm && bm < m && m <= 2 * bm &&
+            warp_k == bk && stages == 3 && input_tiles <= 4 * stages && wn >= wm &&
+            2 * ceil_div(n, bn) <= sms) {
+        const int columns = bn / 2, warp_n = wn / 32 * 16, depth = stages + 1;
+        if (warp_n > 0 && columns % warp_n == 0 && n % columns == 0 &&
+                2 * ceil_div(n, columns) <= 2 * budget) {
+            const auto bytes = shared_size(depth, bm, columns, bk);
+            const int warps = (bm / wm) * (columns / warp_n);
+            if (32 * warps <= at::cuda::getCurrentDeviceProperties()->maxThreadsPerBlock &&
+                    memory.fits_warps(bytes, 1, wm, warp_n, warps))
+                config = {budget, bm, columns, bk, wm, warp_n, depth, bytes};
+        }
+    }
     const bool full_column_wave = world >= 8 && local_m == packet_rows && bn > bm &&
                                   ceil_div(n, bn) == sms && bk == 2 * 64 &&
                                   input_tiles >= 2 * stages && input_tiles <= 4 * stages;
@@ -462,11 +491,11 @@ inline Bf16GemmRSConfig get_bf16_gemm_rs_config(int m, int n, int k, int world, 
         }
     }
     // A long row-owner grid reuses each weight tile across more rows.
-    // Keep the three-stage sender when widening a partial streaming shard.
+    // Leave registers for packet progress when a partial owner pipelines sends.
     const bool partial_streaming = world == 2 && owner_tail && can_pipeline_bf16_gemm_rs(config, m, n, k, world);
-    if (world == 2 && wm == wn && wm % 64 == 0 && n % bn == 0 &&
-            (local_m / bm >= sms || partial_streaming) &&
-            (stages == 4 || (partial_streaming && stages == 3)) &&
+    const bool enough_streaming_rows = !cached_weights && m / bm >= sms;
+    if (world == 2 && !partial_streaming && wm == wn && wm % 64 == 0 && n % bn == 0 &&
+            (local_m / bm >= sms || enough_streaming_rows) && stages == 4 &&
             warp_k == bk && input_tiles >= 8 * stages) {
         const int extended_wm = wm + 16, extended_bm = (bm / wm) * extended_wm;
         const int warps = (bm / wm) * (bn / wn), depth = 3;
@@ -488,6 +517,28 @@ inline Bf16GemmRSConfig get_bf16_gemm_rs_config(int m, int n, int k, int world, 
             bk = warp_k = input_k;
             stages = depth;
             smem = bytes;
+        }
+    }
+
+    // A partial eight-row packet benefits from independent column drains.
+    // Use one warp per execution engine and narrow K to fit the column grid
+    // while leaving enough input iterations for compact packet emission.
+    const bool short_r8 = packet_rows == 8 && m < wm && bm == wm;
+    const bool short_r16 = local_m >= 16 && local_m < 2 * packet_rows &&
+                           m <= bm && bm == 2 * wm && bk > 64;
+    if (world > 4 && owner_tail && (short_r8 || short_r16) && warp_k == bk &&
+            k / bk < 3 * stages && cached_weights) {
+        constexpr int input_k = 64, depth = 3;
+        const int columns = short_r8 ? deep_gemm_adaptive::WE_PER_CU * wn : n / (budget * wn) * wn;
+        if (columns > 0 && columns < bn && n % columns == 0 && k % input_k == 0 &&
+                k / input_k >= 3 * depth) {
+            const int blocks = gemm_rs_column_rounds(n, columns, budget);
+            const int warps = (bm / wm) * (columns / wn);
+            const auto bytes = shared_size(depth, bm, columns, input_k);
+            if (gemm_rs_resident_blocks(wm, wn, warps, std::get<0>(bytes)) >= blocks) {
+                config = {budget, bm, columns, input_k, wm, wn, depth, bytes};
+                warp_k = input_k;
+            }
         }
     }
 

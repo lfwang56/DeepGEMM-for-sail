@@ -528,15 +528,30 @@ inline Fp8GemmRSConfig get_blockwise_gemm_rs_config(int m, int n, int k, int wor
             config = {sm_budget, bm, columns, bk, wm, wn / 4 * 3, stages, shared_size(bm, columns, stages)};
         }
     }
+    // Fill idle CUs with a narrower column grid and one row warp per
+    // complete owner when a single M tile crosses warp boundaries.
+    if (world > 2 && m == bm && !partial_owner && local_m >= 2 * packet_rows &&
+            local_m % wm != 0 && (bm / wm) * (bn / wn) >= 3 * deep_gemm_adaptive::WE_PER_CU &&
+            wn % 32 == 0 && bn % 256 == 0 && n % bn == 0 &&
+            2 * ceil_div(n, bn) <= sm_budget && stages > 3 && cached_weights) {
+        const int columns = bn / 2, warp_n = wn / 2, depth = 3;
+        const auto bytes = shared_size(bm, columns, depth);
+        if (memory.fits_warps(bytes, 1, local_m, warp_n, world * (columns / warp_n)))
+            config = {sm_budget, bm, columns, bk, local_m, warp_n, depth, bytes};
+    }
     adapt_partial_r4_fp8_tile(config, m, n, world, sm_budget, shared_size);
     reserve_output_storage();
     // With at most two tiles per producer, shorten the input pipeline
-    // for a nearly full ragged owner tile and cache-resident K traversal.
+    // when the last M tile spans most of the tile or two full owners.
+    const int tail_rows = m % bm;
+    const bool nearly_full_tail = tail_rows >= 3 * bm / 4 && k_tiles <= 3 * stages;
+    const bool two_owner_tail = world >= 8 && tail_rows >= 2 * local_m && k_tiles <= 4 * stages;
     if (world > 2 && m > bm && local_m >= 2 * packet_rows && partial_owner &&
-            2 * local_m < bm && m % bm >= 3 * bm / 4 && wn >= 64 &&
-            stages > 3 && k_tiles <= 3 * stages &&
-            ceil_div(m, bm) * ceil_div(n, bn) <= 2 * sms &&
-            cached_weights) {
+            2 * local_m < bm && wn >= 64 && stages > 3 && cached_weights &&
+            (nearly_full_tail || two_owner_tail) &&
+            ceil_div(m, bm) * ceil_div(n, bn) <= 2 * sms) {
+        if (!nearly_full_tail)
+            sms = sm_budget;
         --stages;
         smem = shared_size(bm, bn, stages);
     }
