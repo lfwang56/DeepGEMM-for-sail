@@ -565,6 +565,28 @@ inline Bf16GemmRSConfig get_bf16_gemm_rs_config(int m, int n, int k, int world, 
             warp_k = input_k;
         }
     }
+    // A tall warp on a resident tile can trade half of each input stage
+    // for twice the prefetch depth. Split its M fragment without changing
+    // the number of output tiles or the shared-memory footprint.
+    if (owner_tail && local_m >= packet_rows && m <= bm && ceil_div(n, bn) <= sms &&
+            cached_weights && wm > 2 * wn && stages == 2 && bk >= 256 && bk % 128 == 0 &&
+            ceil_div(k, bk) <= 4 * stages && k % (bk / 2) == 0) {
+        constexpr int mma_rows = 16;
+        const int input_k = bk / 2, depth = 2 * stages;
+        const auto bytes = shared_size(depth, bm, bn, input_k);
+        int row_warp = wm / (2 * mma_rows) * mma_rows;
+        while (bm % row_warp != 0)
+            row_warp -= mma_rows;
+        for (int column_warp = wn; column_warp <= bn; column_warp += mma_rows) {
+            const int warps = (bm / row_warp) * (bn / column_warp);
+            if (bn % column_warp == 0 && warps <= 2 * deep_gemm_adaptive::WE_PER_CU &&
+                    memory.fits_warps(bytes, 1, row_warp, column_warp, warps)) {
+                config = {sms, bm, bn, input_k, row_warp, column_warp, depth, bytes};
+                warp_k = input_k;
+                break;
+            }
+        }
+    }
     return finish();
 }
 

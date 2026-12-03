@@ -627,6 +627,19 @@ inline Fp8GemmRSConfig get_blockwise_gemm_rs_config(int m, int n, int k, int wor
         if (memory.fits_warps(bytes, 1, rows, wn, (bm / wm) * (bn / wn)))
             config = {sm_budget, block_rows, bn, bk, rows, wn, stages, bytes};
     }
+    // Keep full-width accumulator fragments and restore prefetch depth
+    // when a long K loop already fits in one producer wave.
+    const int wider_wn = 2 * wn, deeper_stages = stages + 1;
+    if (world == 2 && m <= bm && m > 2 * wm && local_m % wm != 0 &&
+            wn == mma_rows && bn % wider_wn == 0 && stages == 3 &&
+            k_tiles >= 4 * stages && ceil_div(n, bn) <= sms) {
+        const auto deeper = shared_size(bm, bn, deeper_stages);
+        if (memory.fits_warps(deeper, 1, wm, wider_wn, (bm / wm) * (bn / wider_wn))) {
+            wn = wider_wn;
+            stages = deeper_stages;
+            smem = deeper;
+        }
+    }
     return finish();
 }
 
