@@ -22,7 +22,8 @@ struct ChannelwiseRSMainloop<
                                                               cute::size(Mma{}),
                                                               !OwnerRows && DG_GEMM_RS_M % (DG_GEMM_RS_WORLD * BlockM) != 0
                                                                   ? DG_GEMM_RS_M / DG_GEMM_RS_WORLD : 0,
-                                                              DG_GEMM_RS_N % cute::size<1>(Tile{}) != 0>, SLA,
+                                                              DG_GEMM_RS_N % cute::size<1>(Tile{}) != 0,
+                                                              (DG_GEMM_RS_WORLD == 2)>, SLA,
                                                           SCA, TA, CB, SLB, SCB, TB>;
 };
 
@@ -56,11 +57,11 @@ class Fp8ChannelwiseGemmRS
 
     template <class Acc, class Shape>
     __device__ void store_owned_tile(const Acc& acc, Shape shape, GemmRSState state, int epoch,
-                                     int owner, int mt, int nt) {
+                                     int owner, int row_atom, int nt) {
         using namespace cute;
         const auto phase = int64_t((epoch - 1) & 1) * state.phase_elements() / 2 +
                            int64_t(Rank) * GemmRSPackets<LM>::StorageRows * N / 2;
-        const int first_atom = mt * (BM / 16) * (N / 16) + nt * (BN / 16);
+        const int first_atom = row_atom * (N / 16) + nt * (BN / 16);
         auto* destination = reinterpret_cast<uint32_t*>(state.peer(owner)) + phase + first_atom * 128;
         const auto coords = TiledMma{}.get_slice((threadIdx.x / 32) * 32).partition_C(
             make_identity_tensor(take<0, 2>(shape)));
@@ -86,18 +87,34 @@ class Fp8ChannelwiseGemmRS
         constexpr int World = DG_GEMM_RS_WORLD, Rank = DG_GEMM_RS_RANK, LM = M / World;
         constexpr int BM = size<0>(Shape{}), BN = size<1>(Shape{});
         constexpr bool SplitOwner = !OwnerRows && M % (World * BM) != 0;
+        constexpr bool WholeTileTransport = World == 2 && LM >= 2 * BM;
         int owner = 0;
+        int whole_owner = -1;
+        if constexpr (WholeTileTransport) {
+            const int first_row = mt * BM, tile_owner = first_row / LM;
+            if (first_row + BM <= (tile_owner + 1) * LM) {
+                whole_owner = tile_owner;
+                if (tile_owner == Rank) {
+                    store_owned_tile(acc, shape, state, epoch, tile_owner, first_row / 16 - tile_owner * LM / 16, nt);
+                    return;
+                }
+            }
+        }
         if constexpr (OwnerRows) {
             owner = mt / OwnerTiles;
             mt %= OwnerTiles;
             if (owner == Rank) {
-                store_owned_tile(acc, shape, state, epoch, owner, mt, nt);
+                store_owned_tile(acc, shape, state, epoch, owner, mt * (BM / 16), nt);
                 return;
             }
         } else if constexpr (!SplitOwner) {
-            auto coords = TiledMma{}.get_slice((threadIdx.x / 32) * 32).partition_C(
-                make_identity_tensor(take<0, 2>(shape)));
-            owner = (mt * BM + get<0>(coords(0))) / LM;
+            if constexpr (WholeTileTransport) {
+                owner = whole_owner;
+            } else {
+                auto coords = TiledMma{}.get_slice((threadIdx.x / 32) * 32).partition_C(
+                    make_identity_tensor(take<0, 2>(shape)));
+                owner = (mt * BM + get<0>(coords(0))) / LM;
+            }
             if (owner == Rank) {
                 store_packets<M, N, World, Rank>(state, epoch, acc, TiledMma{}, shape, mt, nt);
                 return;
@@ -114,16 +131,20 @@ class Fp8ChannelwiseGemmRS
                 transport.base_offset += nt * BN / 16 * 128;
             transport.own_rank = Rank;
             if constexpr (Transport::ReuseOwnerAddress) {
-                const auto coordinate = TiledMma{}.get_slice((threadIdx.x / 32) * 32).partition_C(
-                    make_identity_tensor(take<0, 2>(shape)));
-                const int first_row = mt * BM + get<0>(coordinate(0));
-                const int last_row = mt * BM + get<0>(coordinate(size(Acc{}) - 8)) + 15;
-                const int first_owner = first_row / LM;
-                if (last_row < M && first_owner != Rank && last_row / LM == first_owner) {
-                    const int row_atom = mt * (BM / 16) - first_owner * LM / 16;
+                if constexpr (World > 2) {
+                    const auto coordinate = TiledMma{}.get_slice((threadIdx.x / 32) * 32).partition_C(
+                        make_identity_tensor(take<0, 2>(shape)));
+                    const int first_row = mt * BM + get<0>(coordinate(0));
+                    const int last_row = mt * BM + get<0>(coordinate(size(Acc{}) - 8)) + 15;
+                    const int first_owner = first_row / LM;
+                    if (last_row < M && first_owner != Rank && last_row / LM == first_owner)
+                        whole_owner = first_owner;
+                }
+                if (whole_owner >= 0) {
+                    const int row_atom = mt * (BM / 16) - whole_owner * LM / 16;
                     const int atom = row_atom * (N / 16) + nt * (BN / 16);
-                    transport.destination = reinterpret_cast<uint32_t*>(state.peer(first_owner)) +
-                                            transport.base_offset + atom * 128;
+                    transport.destination = reinterpret_cast<uint32_t*>(state.peer(whole_owner)) + phase +
+                                            int64_t(Rank) * GemmRSPackets<LM>::StorageRows * N / 2 + atom * 128;
                     transport.own_rank = -1;
                 }
             }
@@ -205,7 +226,7 @@ class Fp8ChannelwiseGemmRS
                 transport.clear_pending();
                 stage_remote(acc, shape, state, epoch, int(mt), int(nt), transport);
             } else if constexpr (OwnerRows) {
-                store_owned_tile(acc, shape, state, epoch, int(mt) / OwnerTiles, int(mt) % OwnerTiles, int(nt));
+                store_owned_tile(acc, shape, state, epoch, int(mt) / OwnerTiles, int(mt) % OwnerTiles * (BM / 16), int(nt));
             } else {
 #if __HGGC_ARCH__ == 150
                 constexpr int OutputOffset = DG_GEMM_RS_SHARED_BUDGET - BM * BN * 2;

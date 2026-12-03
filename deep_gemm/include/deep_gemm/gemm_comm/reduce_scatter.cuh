@@ -978,7 +978,7 @@ __device__ void finish_tiles(GemmRSState state, int epoch, __ppu_bfloat16* outpu
 #if defined(DG_GEMM_RS_M) && defined(DG_GEMM_RS_WORLD) && defined(DG_GEMM_RS_RANK)
 namespace deep_gemm::gemm_comm {
 template <class Copy, class Mma, class Shape, int SharedPackets, int N, int Threads = cute::size(Mma{}),
-          int LocalM = 0, bool MaskN = false>
+          int LocalM = 0, bool MaskN = false, bool CacheFullTileOwner = false>
 struct GemmRSSendCopy : Copy {
     const uint4* staging = nullptr;
     uint32_t* destination = nullptr;
@@ -989,8 +989,8 @@ struct GemmRSSendCopy : Copy {
     int64_t base_offset = 0;
     static constexpr int Packets = cute::size<0>(Shape{}) * cute::size<1>(Shape{}) / Threads / 8;
     static constexpr int SharedPacketCount = SharedPackets;
-    static constexpr bool ReuseOwnerAddress = DG_GEMM_RS_WORLD > 2 && LocalM % 16 != 0 &&
-                                              LocalM >= 2 * cute::size<0>(Shape{});
+    static constexpr bool ReuseOwnerAddress = LocalM >= 2 * cute::size<0>(Shape{}) &&
+        (CacheFullTileOwner || (DG_GEMM_RS_WORLD > 2 && LocalM % 16 != 0));
     static constexpr int Warps = Threads / 32;
     static_assert(SharedPackets % 2 == 0);
     static_assert(SharedPackets > 0 && SharedPackets <= Packets);
@@ -1047,14 +1047,14 @@ struct GemmRSSendCopy : Copy {
             if constexpr (DG_GEMM_RS_M % cute::size<0>(Shape{}) != 0)
                 if (row + m_offset >= DG_GEMM_RS_M)
                     return;
-            if constexpr (LocalM % 16 != 0) {
-                if constexpr (ReuseOwnerAddress) {
-                    if (own_rank < 0) {
-                        const int atom = row / 16 * (N / 16) + col / 16;
-                        __ppu_remote_store_bulk_ncp_b32x4(destination + atom * 128, payload);
-                        return;
-                    }
+            if constexpr (ReuseOwnerAddress) {
+                if (own_rank < 0) {
+                    const int atom = row / 16 * (N / 16) + col / 16;
+                    __ppu_remote_store_bulk_ncp_b32x4(destination + atom * 128, payload);
+                    return;
                 }
+            }
+            if constexpr (LocalM % 16 != 0) {
                 store_owner_packet<DG_GEMM_RS_M, N, DG_GEMM_RS_WORLD, DG_GEMM_RS_RANK>(
                     *this, base_offset, row + m_offset, N - n_remaining + col, payload);
                 return;
@@ -1094,9 +1094,9 @@ struct GemmRSSendCopy : Copy {
     }
 };
 template <bool SplitAIU = true, class CA, class Mma, class Shape, int SharedPackets, int N,
-          int Threads, int LocalM, bool MaskN, class SEa, class SLa, class DEa,
+          int Threads, int LocalM, bool MaskN, bool CacheFullTileOwner, class SEa, class SLa, class DEa,
           class DLa, class CB, class SEb, class SLb, class DEb, class DLb>
-__device__ __forceinline__ void copy_aiu(const GemmRSSendCopy<CA, Mma, Shape, SharedPackets, N, Threads, LocalM, MaskN>& a,
+__device__ __forceinline__ void copy_aiu(const GemmRSSendCopy<CA, Mma, Shape, SharedPackets, N, Threads, LocalM, MaskN, CacheFullTileOwner>& a,
                                          const cute::Tensor<SEa, SLa>& sa, cute::Tensor<DEa, DLa>&& da, const CB& b,
                                          const cute::Tensor<SEb, SLb>& sb, cute::Tensor<DEb, DLb>&& db, int& warp) {
     cute::copy_aiu<SplitAIU>(static_cast<const CA&>(a), sa, static_cast<cute::Tensor<DEa, DLa>&&>(da), b, sb,

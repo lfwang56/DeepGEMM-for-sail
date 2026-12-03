@@ -429,16 +429,17 @@ inline Fp8GemmRSConfig get_blockwise_gemm_rs_config(int m, int n, int k, int wor
             config = {sm_budget, split_bm, split_bn, bk, split_wm, split_wn, split_stages, split_smem};
         }
     }
-    // Narrow the accumulator for partial R16 owners. Keep the input depth
-    // for a short K loop when the tail contains parts of two owners.
-    const int partial_rows = m % bm;
-    const bool preserve_depth = world >= 8 && wm == 2 * mma_rows && stages >= 4 &&
-                                k_tiles <= 2 * stages && partial_rows > local_m && partial_rows < 2 * local_m;
+    // Narrow the accumulator for partial R16 owners. Keep a deep input pipe
+    // when the narrower fragments fit in the short K loop and two waves.
+    const int deep_stages = std::max(stages, 4);
+    const int half_width_tiles = ceil_div(m, bm) * ceil_div(n, bn / 2);
+    const bool preserve_depth = world >= 8 && wm == 2 * mma_rows && stages >= 3 &&
+                                k_tiles <= 2 * deep_stages && half_width_tiles <= 2 * sm_budget;
     if (world > 2 && m > bm && local_m < bm / 2 && packet_rows == 16 &&
             local_m % wm != 0 && wn >= 64 && wn % 32 == 0 && (wm > 32 || preserve_depth) &&
             k_tiles <= 4 * 3 && cached_weights &&
             is_blockwise_gemm_rs_n_tile(bn / 2) && ceil_div(m, bm) * ceil_div(n, bn) <= sm_budget) {
-        const int next_bn = bn / 2, next_wn = wn / 2, next_stages = preserve_depth ? stages : std::min(stages, 3);
+        const int next_bn = bn / 2, next_wn = wn / 2, next_stages = preserve_depth ? deep_stages : std::min(stages, 3);
         const auto next_smem = shared_size(bm, next_bn, next_stages);
         const int next_tiles = ceil_div(m, bm) * ceil_div(n, next_bn);
         const int blocks = preserve_depth ? 1 : 2;
@@ -553,6 +554,17 @@ inline Fp8GemmRSConfig get_blockwise_gemm_rs_config(int m, int n, int k, int wor
         if (memory.fits_warps(bytes, 1, local_m, warp_n, world * (columns / warp_n)))
             config = {sm_budget, bm, columns, bk, local_m, warp_n, depth, bytes};
     }
+    // Merge two narrow producer columns when they can share one CTA
+    // without increasing the accumulator area of a warp.
+    if (world >= 8 && m <= bm && local_m < wm && partial_owner && cached_weights &&
+            wm % (2 * mma_rows) == 0 && wm == 2 * wn && bn == 2 * wn &&
+            stages >= 3 && k_tiles >= 3 * stages && k_tiles <= 4 * stages && ceil_div(n, bn) > sms &&
+            ceil_div(n, 2 * bn) <= sm_budget) {
+        const auto bytes = shared_size(bm, 2 * bn, stages);
+        const int warps = (bm / (wm / 2)) * (bn / wn);
+        if (memory.fits_warps(bytes, 1, wm / 2, 2 * wn, warps))
+            config = {sm_budget, bm, 2 * bn, bk, wm / 2, 2 * wn, stages, bytes};
+    }
     adapt_partial_r4_fp8_tile(config, m, n, world, sm_budget, shared_size);
     reserve_output_storage();
     // With at most two tiles per producer, shorten the input pipeline
@@ -626,6 +638,14 @@ inline Fp8GemmRSConfig get_blockwise_gemm_rs_config(int m, int n, int k, int wor
         const auto bytes = shared_size(block_rows, bn, stages);
         if (memory.fits_warps(bytes, 1, rows, wn, (bm / wm) * (bn / wn)))
             config = {sm_budget, block_rows, bn, bk, rows, wn, stages, bytes};
+    }
+    // Both short owners can use a single M warp. Keep their streaming
+    // column grid resident while removing the extra row-warp group.
+    if (world == 2 && wm < m && m <= bm && bm == 2 * wm && local_m < wm &&
+            partial_owner && wn == mma_rows && bn / wn >= 4 && k_tiles >= 4 * stages) {
+        const int blocks = gemm_rs_column_rounds(n, bn, sms);
+        if (blocks <= 2 && memory.fits_warps(smem, blocks, bm, wn, (bn / wn) * blocks))
+            wm = bm;
     }
     // Keep full-width accumulator fragments and restore prefetch depth
     // when a long K loop already fits in one producer wave.
