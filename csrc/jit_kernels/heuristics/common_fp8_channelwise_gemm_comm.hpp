@@ -712,9 +712,9 @@ inline Fp8GemmRSConfig get_channelwise_gemm_rs_config(int m, int n, int k, int w
             config = {sm_budget, m, bn, 2 * bk, 2 * wm, wn / 2, depth, bytes};
     // Keep a nearly full two-tile ragged M extent in one tile so each
     // column can publish and reduce without waiting for a second producer.
-    } else if (world >= 8 && partial_r16_owner && m > bm && m <= 2 * bm &&
+    } else if (world >= 8 && owner_tail && packet_rows == 16 && m > bm && m <= 2 * bm &&
             2 * bm - m <= 2 * packet_rows && local_m < wm && wm - local_m <= packet_rows / 2 &&
-            bk == 128 && stages == 3 && ceil_div(k, bk) <= 4 * stages &&
+            bk == 128 && stages >= 3 && ceil_div(k, bk) <= 4 * 3 &&
             n % (2 * bn) == 0 && ceil_div(n, 2 * bn) <= sm_budget) {
         const int wide_tiles = n / (2 * bn);
         const bool use_wide = 2 * wide_tiles >= sm_budget;
@@ -769,11 +769,11 @@ inline Fp8GemmRSConfig get_channelwise_gemm_rs_config(int m, int n, int k, int w
         if (columns > bn && columns < 2 * bn)
             use_resident_tile(estimate({bm / 2, columns, bk, wm / 2, columns / 2, stages}), 1);
     }
-    // Keep a balanced M/N warp grid for short partial owner shards when
-    // the smaller fragments fit in the same resident producer rounds.
+    // Balance the M/N warp grid for partial owners shorter than two M warps
+    // when the smaller fragments fit in the same resident producer rounds.
     const int panel = 4 * wm;
-    if (world >= 8 && wm == 3 * 16 && local_m % packet_rows != 0 &&
-            local_m >= 2 * packet_rows && local_m <= wm + 2 * packet_rows &&
+    if (world > 2 && wm == 3 * 16 && owner_tail &&
+            local_m >= 2 * packet_rows && local_m < 2 * wm &&
             m > panel && m < 3 * panel && bm >= panel && (bm != panel || bn != panel) &&
             bk == 128 && stages == 3 && (bm / wm) * (bn / wn) >= 2 * deep_gemm_adaptive::WE_PER_CU) {
         const auto balanced = estimate({panel, panel, bk, wm, wm, stages});
