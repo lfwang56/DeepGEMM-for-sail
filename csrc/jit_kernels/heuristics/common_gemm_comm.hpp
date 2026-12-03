@@ -198,7 +198,7 @@ inline void adapt_gemm_rs_n_grid(GemmCommTileConfig& config, int m, int n, int t
 
 // Share the boundary-owner tile adjustment across FP8 quantizations.
 template <class SmemConfig>
-inline void adapt_gemm_rs_m_tile(GemmCommTileConfig& config, int m, int n, int world, int sm_budget, int minimum_warps,
+inline void adapt_gemm_rs_m_tile(GemmCommTileConfig& config, int m, int n, int k, int world, int sm_budget, int minimum_warps,
                                 const SmemConfig& shared_size) {
     auto& [sms, bm, bn, bk, wm, wn, stages, smem] = config;
     const int padded_m = ceil_div(m, bm) * bm;
@@ -231,8 +231,10 @@ inline void adapt_gemm_rs_m_tile(GemmCommTileConfig& config, int m, int n, int w
     } else {
         if (rows >= padded_m)
             return;
-        // Removing padded M work must retain compute parallelism.
-        if (boundary && int64_t(ceil_div(m, bm)) * ceil_div(n, bn) < 2 * int64_t(sms)) {
+        // When the K loop spans at most two pipeline fills, extra producers
+        // can repay the shorter prefetch pipeline even for aligned owners.
+        const bool short_k = ceil_div(k, bk) <= 2 * stages;
+        if ((boundary || short_k) && int64_t(ceil_div(m, bm)) * ceil_div(n, bn) < 2 * int64_t(sms)) {
             while (columns >= 128 && (columns & (columns - 1)) == 0 &&
                     (ceil_div(n, columns) < parallel_tiles ||
                      int64_t(rows / warp_m) * (columns / warp_n) * 32 >

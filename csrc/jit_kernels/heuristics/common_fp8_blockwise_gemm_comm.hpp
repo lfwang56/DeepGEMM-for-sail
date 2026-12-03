@@ -317,7 +317,7 @@ inline Fp8GemmRSConfig get_blockwise_gemm_rs_config(int m, int n, int k, int wor
             ceil_div(m, bm) * columns <= sm_budget && (bm / wm) * column_warps <= warp_budget &&
             ceil_div(m, wm) * column_warps > warp_budget;
         if (!keep_native_rows)
-            adapt_gemm_rs_m_tile(config, m, n, world, sm_budget, 4, shared_size);
+            adapt_gemm_rs_m_tile(config, m, n, k, world, sm_budget, 4, shared_size);
         // Smaller warp accumulators can make two CTAs resident without
         // introducing padded M work for a full row-owner tile.
         if (world > 2 && local_m == bm && wm % (3 * 16) == 0 && wn % 32 == 0 &&

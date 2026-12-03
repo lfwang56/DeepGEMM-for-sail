@@ -111,7 +111,7 @@ inline Fp8GemmRSConfig get_channelwise_gemm_rs_config(int m, int n, int k, int w
     if (owner_tail &&
             (world > 2 || m <= bm) &&
             (m >= bm || weight_bytes <= properties->l2CacheSize)) {
-        adapt_gemm_rs_m_tile(config, m, n, world, sm_budget, 2,
+        adapt_gemm_rs_m_tile(config, m, n, k, world, sm_budget, 2,
             [&](int rows, int columns, int input_stages) {
                 return deep_gemm_int8::get_smem_config(input_stages, k, rows, columns, bk, 1);
             });
