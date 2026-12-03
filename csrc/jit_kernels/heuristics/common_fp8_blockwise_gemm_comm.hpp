@@ -239,7 +239,10 @@ inline Fp8GemmRSConfig get_blockwise_gemm_rs_config(int m, int n, int k, int wor
         const int wide_bn = full_panel ? full_bn : refined_bn;
         const int wide_wn = full_panel ? 2 * wn : wn / 2 * 3;
         const int wide_stages = full_panel ? stages : 3;
+        // Avoid padded N panels on tall warp accumulators.
+        const bool balanced_tail = n % wide_bn == 0 || wm <= wide_wn;
         if ((full_panel || (wide_bn == 192 && 64 % (16 * (wide_bn / wide_wn)) == 0)) && wn % 32 == 0 &&
+                balanced_tail &&
                 ceil_div(rows * ceil_div(n, wide_bn), sm_budget) < resident_rounds &&
                 memory.fits(shared_size(bm, wide_bn, wide_stages)) &&
                 deep_gemm_adaptive::tile_spill_ok(wm, wide_wn, (bm / wm) * (bn / wn))) {
@@ -404,31 +407,42 @@ inline Fp8GemmRSConfig get_blockwise_gemm_rs_config(int m, int n, int k, int wor
             }
         }
     }
+    const bool split_odd_warps = world >= 8 && bm % (2 * wm) != 0 && wm > mma_rows &&
+                                 stages > 3 && k_tiles <= 4 * (stages - 1) && cached_weights;
     if (world > 2 && m <= bm && local_m >= packet_rows && partial_owner &&
-            m > bm / 2 && bm % (2 * wm) == 0 && bn == 128 && wn % 32 == 0 &&
+            m > bm / 2 && (split_odd_warps || bm % (2 * wm) == 0) && bn == 128 && wn % 32 == 0 &&
             gemm_rs_column_rounds(n, bn, sms) == 2) {
-        // Split a complete M tile when both grids need two producer rounds.
-        // The smaller input tile leaves space for an extra prefetch stage.
-        constexpr int split_bn = 192;
-        const int split_bm = bm / 2;
-        const int split_wm = local_m < 2 * packet_rows && wm % 32 == 0 ? wm / 2 : wm;
-        const auto split_smem = shared_size(split_bm, split_bn, stages + 1);
-        if (split_bm * (bn / wn) >= 4 * wm && split_bm + split_bn < bm + bn &&
-                ceil_div(2 * ceil_div(n, split_bn), sm_budget) == 2 &&
-                memory.fits(split_smem)) {
-            config = {sm_budget, split_bm, split_bn, bk, split_wm, wn / 2 * 3, stages + 1, split_smem};
+        // Balance odd row-warp grids with smaller M fragments. Keep the
+        // cached N panels when this reduces the padded rows per CU.
+        const int split_wm = split_odd_warps ? wm - mma_rows :
+                             local_m < 2 * packet_rows && wm % 32 == 0 ? wm / 2 : wm;
+        const int split_bm = split_odd_warps ? ceil_div(m, 2 * split_wm) * split_wm : bm / 2;
+        const int split_bn = split_odd_warps ? bn : 192;
+        const int split_wn = split_odd_warps ? wn : wn / 2 * 3;
+        const int split_stages = split_odd_warps ? stages - 1 : stages + 1;
+        const int split_rounds = ceil_div(2 * ceil_div(n, split_bn), sm_budget);
+        const auto split_smem = shared_size(split_bm, split_bn, split_stages);
+        const bool less_work = split_odd_warps ? split_rounds * split_bm < 2 * bm &&
+            deep_gemm_adaptive::tile_spill_ok(split_wm, split_wn, (split_bm / split_wm) * (bn / wn)) :
+            split_bm * (bn / wn) >= 4 * wm && split_bm + split_bn < bm + bn && split_rounds == 2;
+        if (less_work && memory.fits(split_smem)) {
+            config = {sm_budget, split_bm, split_bn, bk, split_wm, split_wn, split_stages, split_smem};
         }
     }
-    // Narrow the accumulator when a short R16 owner crosses an M warp.
-    // Admit an extra producer round only for weights that can remain in L2.
+    // Narrow the accumulator for partial R16 owners. Keep the input depth
+    // for a short K loop when the tail contains parts of two owners.
+    const int partial_rows = m % bm;
+    const bool preserve_depth = world >= 8 && wm == 2 * mma_rows && stages >= 4 &&
+                                k_tiles <= 2 * stages && partial_rows > local_m && partial_rows < 2 * local_m;
     if (world > 2 && m > bm && local_m < bm / 2 && packet_rows == 16 &&
-            local_m % wm != 0 && wn >= 64 && wn % 32 == 0 && wm > 32 &&
+            local_m % wm != 0 && wn >= 64 && wn % 32 == 0 && (wm > 32 || preserve_depth) &&
             k_tiles <= 4 * 3 && cached_weights &&
             is_blockwise_gemm_rs_n_tile(bn / 2) && ceil_div(m, bm) * ceil_div(n, bn) <= sm_budget) {
-        const int next_bn = bn / 2, next_wn = wn / 2, next_stages = std::min(stages, 3);
+        const int next_bn = bn / 2, next_wn = wn / 2, next_stages = preserve_depth ? stages : std::min(stages, 3);
         const auto next_smem = shared_size(bm, next_bn, next_stages);
         const int next_tiles = ceil_div(m, bm) * ceil_div(n, next_bn);
-        if (next_tiles <= 2 * sm_budget && memory.fits_warps(next_smem, 2, wm, next_wn, (bm / wm) * (next_bn / next_wn))) {
+        const int blocks = preserve_depth ? 1 : 2;
+        if (next_tiles <= 2 * sm_budget && memory.fits_warps(next_smem, blocks, wm, next_wn, (bm / wm) * (next_bn / next_wn))) {
             config = {sm_budget, bm, next_bn, bk, wm, next_wn, next_stages, next_smem};
         }
     }
