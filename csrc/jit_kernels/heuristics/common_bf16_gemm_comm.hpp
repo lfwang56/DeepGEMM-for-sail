@@ -565,6 +565,22 @@ inline Bf16GemmRSConfig get_bf16_gemm_rs_config(int m, int n, int k, int world, 
             warp_k = input_k;
         }
     }
+    // Fold two producer rows into one if exchanging their N coverage keeps
+    // both grids in one wave and reduces the padded work on each producer.
+    if (world > 2 && owner_tail && local_m < wm && bm < m && m <= 2 * bm &&
+            wm == wn && wm > 16 && warp_k == bk && stages >= 3 && cached_weights &&
+            ceil_div(k, bk) <= 4 * stages && 2 * ceil_div(n, bn) <= sms) {
+        const int row_warp = wm - 16, columns = bn / 2;
+        const int rows = ceil_div(m, row_warp) * row_warp;
+        if (columns % wn == 0 && columns > 0 && ceil_div(n, columns) <= sms &&
+                int64_t(rows) * columns < int64_t(bm) * bn) {
+            const int warps = (rows / row_warp) * (columns / wn);
+            const auto bytes = shared_size(stages, rows, columns, bk);
+            if (32 * warps <= at::cuda::getCurrentDeviceProperties()->maxThreadsPerBlock &&
+                    memory.fits_warps(bytes, 1, row_warp, wn, warps))
+                config = {sms, rows, columns, bk, row_warp, wn, stages, bytes};
+        }
+    }
     // A tall warp on a resident tile can trade half of each input stage
     // for twice the prefetch depth. Split its M fragment without changing
     // the number of output tiles or the shared-memory footprint.
