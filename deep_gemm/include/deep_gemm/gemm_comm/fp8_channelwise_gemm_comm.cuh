@@ -92,7 +92,7 @@ class Fp8ChannelwiseGemmRS
         int whole_owner = -1;
         if constexpr (WholeTileTransport) {
             const int first_row = mt * BM, tile_owner = first_row / LM;
-            if (first_row + BM <= (tile_owner + 1) * LM) {
+            if (!SplitOwner || first_row + BM <= (tile_owner + 1) * LM) {
                 whole_owner = tile_owner;
                 if (tile_owner == Rank) {
                     store_owned_tile(acc, shape, state, epoch, tile_owner, first_row / 16 - tile_owner * LM / 16, nt);
@@ -114,10 +114,10 @@ class Fp8ChannelwiseGemmRS
                 auto coords = TiledMma{}.get_slice((threadIdx.x / 32) * 32).partition_C(
                     make_identity_tensor(take<0, 2>(shape)));
                 owner = (mt * BM + get<0>(coords(0))) / LM;
-            }
-            if (owner == Rank) {
-                store_packets<M, N, World, Rank>(state, epoch, acc, TiledMma{}, shape, mt, nt);
-                return;
+                if (owner == Rank) {
+                    store_packets<M, N, World, Rank>(state, epoch, acc, TiledMma{}, shape, mt, nt);
+                    return;
+                }
             }
         }
         if (SplitOwner || owner != Rank)
